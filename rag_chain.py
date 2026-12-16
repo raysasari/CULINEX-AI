@@ -1,0 +1,516 @@
+import hashlib
+import json
+import os
+import re
+import time
+from collections import Counter
+
+import numpy as np
+import streamlit as st
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_ollama import ChatOllama
+
+
+# Batas skor (0 - 1). Sesuaikan setelah dicoba dengan dataset asli.
+MIN_SCORE = 0.30      # di bawah ini dianggap tidak ketemu
+STRONG_SCORE = 0.55   # di atas ini pasti resep, walau Qwen bilang di luar topik
+
+
+# ==========================================
+# 1. MEMUAT MODEL
+# ==========================================
+
+llm = ChatOllama(model="qwen2.5:1.5b", temperature=0, format="json")
+
+
+@st.cache_resource
+def load_embeddings():
+    return HuggingFaceEmbeddings(
+        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True}
+    )
+
+
+embeddings = load_embeddings()
+
+vector_store = Chroma(
+    collection_name="cookmate_recipes",
+    embedding_function=embeddings,
+    persist_directory="chroma_db"
+)
+
+
+def normalize_text(text):
+    text = str(text or "").lower()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def embed_with_cache(texts, name):
+    """Hitung embedding sekali saja, lalu simpan ke file."""
+
+    fingerprint = hashlib.md5("\n".join(texts).encode("utf-8")).hexdigest()[:10]
+    path = f"index_{name}_{fingerprint}.npy"
+
+    if os.path.exists(path):
+        return np.load(path)
+
+    vectors = []
+
+    for start in range(0, len(texts), 256):
+        vectors.extend(embeddings.embed_documents(texts[start:start + 256]))
+        done = min(start + 256, len(texts))
+        print(f"Mengindeks {name}: {done}/{len(texts)}", flush=True)
+
+    vectors = np.array(vectors)
+    np.save(path, vectors)
+
+    return vectors
+
+
+# ==========================================
+# 2. MEMBUAT INDEKS PENCARIAN (sekali saja)
+#    Semua "kosakata" diambil dari dataset,
+#    tidak ada daftar kata yang ditulis manual.
+# ==========================================
+
+@st.cache_resource(show_spinner="Menyiapkan indeks resep...")
+def load_index():
+
+    data = vector_store.get(include=["metadatas", "documents", "embeddings"])
+
+    docs, titles, full_texts, stored = [], [], [], []
+
+    for metadata, content, vector in zip(
+        data["metadatas"], data["documents"], data["embeddings"]
+    ):
+
+        if not metadata:
+            continue
+
+        title = normalize_text(metadata.get("title"))
+        ingredients = normalize_text(metadata.get("ingredients"))
+
+        if not title or not ingredients:
+            continue
+
+        docs.append(Document(page_content=content or "", metadata=metadata))
+        titles.append(title)
+        full_texts.append(f"{title}. {ingredients}")
+        stored.append(vector)
+
+    if not docs:
+        raise ValueError("Database resep kosong. Cek folder chroma_db.")
+
+    # Embedding resep sudah ada di ChromaDB, tidak perlu dihitung ulang
+    full_vectors = np.array(stored, dtype=float)
+    full_vectors /= np.linalg.norm(full_vectors, axis=1, keepdims=True) + 1e-12
+
+    # Kemiripan huruf: tahan typo dan urutan kata terbalik
+    char_vectorizer = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 4))
+    title_chars = char_vectorizer.fit_transform(titles)
+
+    # Kata yang ada di judul + bahan
+    word_vectorizer = CountVectorizer(binary=True)
+    full_words = word_vectorizer.fit_transform(full_texts)
+
+    # Kata yang jarang muncul diberi bobot lebih besar
+    doc_freq = np.asarray(full_words.sum(axis=0)).ravel()
+    idf = np.log((1 + len(docs)) / (1 + doc_freq))
+
+    # Kata yang sering muncul di langkah memasak = kata biasa
+    step_counts = Counter()
+
+    for doc in docs:
+        steps = normalize_text(doc.metadata.get("steps"))
+        step_counts.update(set(re.findall(r"\w+", steps)))
+
+    # Pasangan kata di judul, dipakai untuk membaca singkatan
+    pair_counts = Counter()
+
+    for title in titles:
+        words = re.findall(r"\w+", title)
+        pair_counts.update(set(zip(words, words[1:])))
+
+    return {
+        "pairs": {pair: n for pair, n in pair_counts.items() if n >= 5},
+        "common_words": {w for w, n in step_counts.items() if n >= 20},
+        "docs": docs,
+        "titles": titles,
+        # Kemiripan makna
+        "title_vectors": embed_with_cache(titles, "judul"),
+        "full_vectors": full_vectors,
+        "char_vectorizer": char_vectorizer,
+        "title_chars": title_chars,
+        "word_vectorizer": word_vectorizer,
+        "full_words": full_words,
+        "idf": idf,
+        "word_counts": doc_freq
+    }
+
+
+# ==========================================
+# 3. MEMAHAMI PERTANYAAN DENGAN QWEN
+#    Hasil Qwen hanya MEMBANTU pencarian,
+#    tidak pernah membuang resep.
+# ==========================================
+
+def understand_question(question):
+
+    prompt = f"""
+Kamu membantu pencarian resep masakan Indonesia.
+
+Jawab hanya JSON:
+{{"intent": "recipe", "query": ""}}
+
+Aturan:
+- intent: "recipe" jika tentang makanan atau masakan, selain itu "outside".
+- query: inti yang dicari (nama masakan, bahan, atau rasa) dalam bahasa Indonesia.
+- Buang kata basa-basi. Jangan menambahkan informasi sendiri.
+- Panjangkan singkatan dan perbaiki salah ketik.
+
+Contoh:
+"buatin aku resep makanan kangkung" -> {{"intent": "recipe", "query": "kangkung"}}
+"resep toppoki" -> {{"intent": "recipe", "query": "toppoki"}}
+"mau masak chicken yang pedas dong" -> {{"intent": "recipe", "query": "ayam pedas"}}
+"siapa presiden indonesia" -> {{"intent": "outside", "query": ""}}
+
+Pertanyaan: {question}
+"""
+
+    try:
+        data = json.loads(llm.invoke(prompt).content)
+
+        return {
+            "intent": normalize_text(data.get("intent")),
+            "query": normalize_text(data.get("query"))
+        }
+
+    except Exception as e:
+        print("Error pemahaman pertanyaan:", e)
+        return {"intent": "recipe", "query": ""}
+
+
+# ==========================================
+# 4. MENCARI RESEP
+# ==========================================
+
+def score_recipes(query, index):
+
+    query_vector = np.array(embeddings.embed_query(query))
+
+    title_meaning = index["title_vectors"] @ query_vector
+    full_meaning = index["full_vectors"] @ query_vector
+
+    query_chars = index["char_vectorizer"].transform([query])
+    title_spelling = (index["title_chars"] @ query_chars.T).toarray().ravel()
+
+    # Berapa banyak kata yang dicari ada di judul/bahan.
+    # Kata yang tidak dikenal dataset otomatis diabaikan.
+    query_words = index["word_vectorizer"].transform([query])
+    weights = query_words.toarray().ravel() * index["idf"]
+    word_match = np.zeros(len(index["docs"]))
+
+    if weights.sum() > 0:
+        word_match = (index["full_words"] @ weights) / weights.sum()
+
+    score = (
+        0.35 * title_meaning
+        + 0.30 * title_spelling
+        + 0.15 * full_meaning
+        + 0.20 * word_match
+    )
+
+    # Harus ada bukti nyata: katanya ada di resep, atau ejaannya mirip judul
+    relevant = (word_match >= 0.3) | (title_spelling >= 0.35)
+
+    return np.where(relevant, score, 0)
+
+
+def expand_abbreviations(text, index):
+    """nasgor -> nasi goreng, dipelajari dari judul di dataset."""
+
+    vocabulary = index["word_vectorizer"].vocabulary_
+
+    def expand(match):
+        word = match.group()
+
+        if len(word) < 6:
+            return word
+
+        column = vocabulary.get(word)
+        word_count = index["word_counts"][column] if column is not None else 0
+
+        # Kata yang memang sering dipakai tidak diutak-atik
+        if word_count >= 0.005 * len(index["docs"]) and word_count >= 5:
+            return word
+
+        candidates = [
+            (count, f"{first} {second}")
+            for (first, second), count in index["pairs"].items()
+            for cut in range(3, len(word) - 2)
+            if first.startswith(word[:cut]) and second.startswith(word[cut:])
+            and count > 2 * word_count
+        ]
+
+        return max(candidates)[1] if candidates else word
+
+    return re.sub(r"\w+", expand, text)
+
+
+def remove_filler(text, index):
+    """Buang kata yang umum di langkah tapi jarang di judul/bahan."""
+
+    vocabulary = index["word_vectorizer"].vocabulary_
+    limit = 0.005 * len(index["docs"])
+
+    def is_filler(word):
+        column = vocabulary.get(word)
+        count = index["word_counts"][column] if column is not None else 0
+        return word in index["common_words"] and count < limit
+
+    kept = [w for w in text.split() if not is_filler(w)]
+
+    return " ".join(kept) or text
+
+
+def is_small_typo(typed, word):
+    """Satu huruf salah, tertukar, atau ketinggalan."""
+
+    if len(word) == len(typed):
+        diff = [i for i in range(len(word)) if word[i] != typed[i]]
+
+        if len(diff) == 1:
+            return True
+
+        return (
+            len(diff) == 2 and diff[1] == diff[0] + 1
+            and word[diff[0]] == typed[diff[1]]
+            and word[diff[1]] == typed[diff[0]]
+        )
+
+    if len(word) == len(typed) + 1:
+        return any(word[:i] + word[i + 1:] == typed for i in range(len(word)))
+
+    return False
+
+
+def fix_typos(text, index):
+    """Betulkan typo memakai kata yang sering muncul di dataset."""
+
+    vocabulary = index["word_vectorizer"].vocabulary_
+
+    def fix(match):
+        typed = match.group()
+
+        if len(typed) < 5 or typed in vocabulary or typed in index["common_words"]:
+            return typed
+
+        candidates = [
+            (index["word_counts"][column], word)
+            for word, column in vocabulary.items()
+            if index["word_counts"][column] >= 5 and is_small_typo(typed, word)
+        ]
+
+        return max(candidates)[1] if candidates else typed
+
+    return re.sub(r"\w+", fix, text)
+
+
+def check_words(text, index, min_count=1):
+    """
+    missing  : kata yang tidak ada di dataset
+    required : kata jarang yang WAJIB ada di resep yang ditampilkan
+    """
+
+    vocabulary = index["word_vectorizer"].vocabulary_
+    total = len(index["docs"])
+    missing, required = [], []
+
+    for word in re.findall(r"\w+", text):
+
+        if len(word) < 4 or word in index["common_words"]:
+            continue
+
+        if word not in vocabulary:
+            missing.append(word)
+            continue
+
+        column = index["full_words"][:, vocabulary[word]].toarray().ravel()
+
+        if min_count <= column.sum() < max(5, 0.01 * total):
+            required.append(column > 0)
+
+    return missing, required
+
+
+def search_recipes(question, understanding=None, limit=3):
+
+    question = expand_abbreviations(normalize_text(question), load_index())
+
+    if understanding is None:
+        understanding = understand_question(question)
+
+    index = load_index()
+
+    original = fix_typos(normalize_text(question), index)
+    cleaned = fix_typos(
+        expand_abbreviations(understanding["query"], index), index
+    )
+
+    # Kalau Qwen hanya membuang kata, pakai versi bersihnya saja.
+    # Kalau Qwen mengganti kata (misalnya menerjemahkan), pakai dua-duanya.
+    only_removed = bool(cleaned) and set(cleaned.split()) <= set(original.split())
+
+    if only_removed:
+        queries = {cleaned}
+    else:
+        queries = {original, cleaned} - {""}
+
+    if not queries:
+        return []
+
+    original = remove_filler(original, index)
+    cleaned = remove_filler(cleaned, index) if cleaned else ""
+    queries = {remove_filler(q, index) for q in queries}
+
+    missing, required = check_words(cleaned or original, index)
+
+    if missing:
+        print("Kata yang tidak ada di dataset:", missing)
+        return []
+
+    # Kalau Qwen membuang nama yang dikenal dataset, tetap diwajibkan
+    if only_removed:
+        _, required = check_words(original, index, min_count=3)
+
+    scores = np.max([score_recipes(q, index) for q in queries], axis=0)
+
+    # Resep wajib memuat nama/bahan jarang yang diminta
+    for has_word in required:
+        scores = np.where(has_word, np.maximum(scores, MIN_SCORE), 0)
+
+    results, seen_titles = [], set()
+
+    for i in np.argsort(scores)[::-1]:
+
+        if scores[i] < MIN_SCORE or len(results) == limit:
+            break
+
+        if index["titles"][i] in seen_titles:
+            continue
+
+        seen_titles.add(index["titles"][i])
+        doc = index["docs"][i]
+
+        results.append(Document(
+            page_content=doc.page_content,
+            metadata={
+                **doc.metadata,
+                "score": round(float(scores[i]), 3),
+                "searched_for": cleaned or original
+            }
+        ))
+
+    return results
+
+
+# ==========================================
+# 5. MEMBUAT JAWABAN CULINEX AI
+# ==========================================
+
+def ask_culinex(question):
+
+    question = expand_abbreviations(normalize_text(question), load_index())
+
+    if not question:
+        return (
+            "Silakan masukkan pertanyaan tentang resep makanan.",
+            [],
+            "outside"
+        )
+
+    start = time.time()
+    understanding = understand_question(question)
+    print("Hasil Qwen:", understanding)
+
+    docs = search_recipes(question, understanding)
+    print("Waktu proses:", round(time.time() - start, 2), "detik")
+
+    for doc in docs:
+        print(" ", doc.metadata["score"], doc.metadata.get("title"))
+
+    best_score = docs[0].metadata["score"] if docs else 0
+
+    if understanding["intent"] == "outside" and best_score < STRONG_SCORE:
+        answer = (
+            "Maaf, aku hanya bisa membantu mencari resep makanan "
+            "dari database Indonesian Food Recipes berdasarkan "
+            "nama masakan, bahan, atau rasa. Yuk, tanyakan resep makanan!"
+        )
+        return answer, [], "outside"
+
+    if not docs:
+        index = load_index()
+        missing, _ = check_words(
+            fix_typos(understanding["query"] or question, index), index
+        )
+        answer = (
+            "Maaf, aku belum menemukan resep yang cocok "
+            "di database. Coba gunakan nama masakan atau "
+            "bahan yang berbeda."
+        )
+
+        if missing:
+            answer = (
+                f"Maaf, resep dengan kata '{', '.join(missing)}' belum ada "
+                "di database. Cek ejaannya, atau coba nama masakan lain."
+            )
+
+        return answer, [], "recipe"
+
+    answer = (
+        "Aku menemukan beberapa resep untuk "
+        f"'{docs[0].metadata['searched_for']}'.\n"
+    )
+
+    for i, recipe in enumerate(docs, 1):
+        meta = recipe.metadata
+
+        answer += f"""
+
+## {i}. {meta.get("title", "")}
+
+**Kategori:** {meta.get("category", "")}
+
+### Bahan-bahan
+
+{meta.get("ingredients", "")}
+
+### Langkah Memasak
+
+{meta.get("steps", "")}
+
+**Link resep:** {meta.get("url", "")}
+
+"""
+
+    return answer, docs, "recipe"
+
+
+if __name__ == "__main__":
+
+    load_index()
+
+    while True:
+        question = input("\nPertanyaan (ketik 'keluar' untuk berhenti): ")
+
+        if question.strip().lower() == "keluar":
+            break
+
+        answer, docs, question_type = ask_culinex(question)
+        print(answer)
