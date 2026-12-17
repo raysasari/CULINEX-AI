@@ -890,7 +890,7 @@ def get_recipe_image(recipe: dict):
 def render_recipe_card_content(recipe: dict):
     img_src = get_recipe_image(recipe)
     if img_src:
-        st.image(img_src, use_container_width=True)
+        st.image(img_src, width="stretch")
 
     st.caption(f"Kategori: {recipe['category']}  •  Link Dataset: {recipe['url']}")
 
@@ -1093,8 +1093,7 @@ elif page == "Recipes":
 
                 img_src = get_recipe_image(recipe)
                 if img_src:
-                    st.image(img_src, use_container_width=True)
-
+                    st.image(img_src, width="stretch")
                 if st.button("Lihat Resep", key=f"btn_{recipe['id']}", use_container_width=True):
                     if show_recipe_dialog is not None:
                         show_recipe_dialog(recipe)

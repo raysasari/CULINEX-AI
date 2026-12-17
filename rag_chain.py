@@ -12,8 +12,10 @@ from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from langchain_ollama import ChatOllama
+from langchain_openai import ChatOpenAI
+from dotenv import load_dotenv
 
+load_dotenv()
 
 # Batas skor (0 - 1). Sesuaikan setelah dicoba dengan dataset asli.
 MIN_SCORE = 0.30      # di bawah ini dianggap tidak ketemu
@@ -24,7 +26,12 @@ STRONG_SCORE = 0.55   # di atas ini pasti resep, walau Qwen bilang di luar topik
 # 1. MEMUAT MODEL
 # ==========================================
 
-llm = ChatOllama(model="qwen2.5:1.5b", temperature=0, format="json")
+llm = ChatOpenAI(
+    model="glm-4-7-flash:free",
+    api_key=os.getenv("KENARI_API_KEY"),
+    base_url="https://kenari.id/v1",
+    temperature=0
+)
 
 
 @st.cache_resource

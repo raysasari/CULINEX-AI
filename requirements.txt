@@ -1,8 +1,11 @@
+
 streamlit
 langchain
 langchain-community
 langchain-chroma
-langchain-ollama
+langchain-openai
+python-dotenv
 sentence-transformers
 langchain-huggingface
-pandas 
+pandas
+numpy
