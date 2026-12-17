@@ -1115,6 +1115,7 @@ elif page == "Recipes":
     """, unsafe_allow_html=True)
 
 
+
 # ==========================================
 # ABOUT
 # ==========================================
@@ -1126,29 +1127,90 @@ elif page == "About":
         <div class="eyebrow">ABOUT THE PROJECT</div>
         <h1>About CULINEX AI.</h1>
         <p>
-        A recipe assistant designed to help users
-        discover meals and explore cooking ideas.
+            A Generative AI-powered recipe assistant
+            designed to help users discover recipes
+            based on available ingredients or dish names.
         </p>
     </div>
     """, unsafe_allow_html=True)
 
-    st.markdown(
-        '<div class="section-title">What is CULINEX AI?</div>',
-        unsafe_allow_html=True
-    )
+    # About the Project
+    st.markdown("""
+    <div class="section-title">About the Project</div>
+    """, unsafe_allow_html=True)
 
     st.write("""
-    CULINEX AI is an Indonesian recipe assistant
-    built using Retrieval-Augmented Generation (RAG)
-    and LangChain.
+    CULINEX AI is a Generative AI project developed
+    as an AI-powered recipe assistant.
 
-    It helps users find recipes based on their questions
-    and available ingredients.
+    It helps users discover recipes based on available
+    ingredients or dish names.
 
-    Recipe information is retrieved from a recipe dataset
-    to provide relevant cooking information.
+    Developed as part of a class project by
+    **Class 3 AIDA 2 – Group 3**.
     """)
 
+    # Project Members
+    st.markdown("""
+    <div class="section-title">Project Members</div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("""
+    <div class="info-card">
+        <p>• Aulia Neysyabilla</p>
+        <p>• Raysa Sari Dewi</p>
+        <br>
+        <strong>Project Supervisor</strong>
+        <p>M. Riza Iqbal Latief, S.T.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Technologies & Tools
+    st.markdown("""
+    <div class="section-title">Technologies & Tools</div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("""
+    <div class="info-card">
+        <p><strong>Programming Language</strong><br>Python</p>
+        <p><strong>Framework & Libraries</strong><br>
+        LangChain · Streamlit · Hugging Face Sentence Transformers</p>
+        <p><strong>Language Model</strong><br>
+        Qwen 2.5 (1.5B) · Ollama</p>
+        <p><strong>AI Architecture</strong><br>
+        Retrieval-Augmented Generation (RAG)</p>
+        <p><strong>Vector Database</strong><br>
+        ChromaDB</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Database & Dataset
+    st.markdown("""
+    <div class="section-title">Database & Dataset</div>
+    """, unsafe_allow_html=True)
+
+    st.write("""
+    - **Vector Database:** ChromaDB
+    - **Dataset Source:** Kaggle – Indonesian Food Recipes by *canggih*
+    - **Recipe Categories:** Chicken, Fish, Eggs, Beef,
+      Goat, Tempeh, Tofu, and Shrimp.
+    """)
+
+    # User Interface & Design
+    st.markdown("""
+    <div class="section-title">User Interface & Design</div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("""
+    <div class="info-card">
+        <p>• Streamlit</p>
+        <p>• Custom CSS</p>
+        <p>• HTML</p>
+        <p>• SVG</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Footer
     st.markdown("""
     <div class="footer">
         CULINEX AI &nbsp; | &nbsp; Cook Smart. Eat Happy.
