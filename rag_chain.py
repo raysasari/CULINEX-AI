@@ -19,7 +19,7 @@ load_dotenv()
 
 # Batas skor (0 - 1). Sesuaikan setelah dicoba dengan dataset asli.
 MIN_SCORE = 0.30      # di bawah ini dianggap tidak ketemu
-STRONG_SCORE = 0.55   # di atas ini pasti resep, walau Qwen bilang di luar topik
+STRONG_SCORE = 0.55   # di atas ini pasti resep, walau LLM bilang di luar topik
 
 
 # ==========================================
@@ -27,10 +27,12 @@ STRONG_SCORE = 0.55   # di atas ini pasti resep, walau Qwen bilang di luar topik
 # ==========================================
 
 llm = ChatOpenAI(
-    model="glm-4-7-flash:free",
+    model=os.getenv("KENARI_MODEL", "glm-4-7-flash:free"),
     api_key=os.getenv("KENARI_API_KEY"),
     base_url="https://kenari.id/v1",
-    temperature=0
+    temperature=0,
+    timeout=30,
+    max_retries=2
 )
 
 
@@ -45,10 +47,18 @@ def load_embeddings():
 
 embeddings = load_embeddings()
 
+# Lokasi database mengikuti lokasi file ini, bukan folder tempat dijalankan
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_DIR = os.path.join(BASE_DIR, "chroma_db")
+DB_FILE = os.path.join(DB_DIR, "chroma.sqlite3")
+
+# Dicek sebelum Chroma dibuka, karena Chroma membuat file kosong kalau tidak ada
+DB_SIZE = os.path.getsize(DB_FILE) if os.path.exists(DB_FILE) else None
+
 vector_store = Chroma(
     collection_name="cookmate_recipes",
     embedding_function=embeddings,
-    persist_directory="chroma_db"
+    persist_directory=DB_DIR
 )
 
 
@@ -61,7 +71,7 @@ def embed_with_cache(texts, name):
     """Hitung embedding sekali saja, lalu simpan ke file."""
 
     fingerprint = hashlib.md5("\n".join(texts).encode("utf-8")).hexdigest()[:10]
-    path = f"index_{name}_{fingerprint}.npy"
+    path = os.path.join(BASE_DIR, f"index_{name}_{fingerprint}.npy")
 
     if os.path.exists(path):
         return np.load(path)
@@ -111,7 +121,12 @@ def load_index():
         stored.append(vector)
 
     if not docs:
-        raise ValueError("Database resep kosong. Cek folder chroma_db.")
+        if DB_SIZE is None:
+            reason = f"file {DB_FILE} tidak ada di server"
+        else:
+            reason = f"chroma.sqlite3 ada ({DB_SIZE} byte) tapi tidak berisi resep"
+
+        raise ValueError(f"Database resep kosong: {reason}.")
 
     # Embedding resep sudah ada di ChromaDB, tidak perlu dihitung ulang
     full_vectors = np.array(stored, dtype=float)
@@ -129,12 +144,31 @@ def load_index():
     doc_freq = np.asarray(full_words.sum(axis=0)).ravel()
     idf = np.log((1 + len(docs)) / (1 + doc_freq))
 
-    # Kata yang sering muncul di langkah memasak = kata biasa
+    # Hitung berapa resep yang memuat tiap kata di langkah memasak
     step_counts = Counter()
 
     for doc in docs:
         steps = normalize_text(doc.metadata.get("steps"))
         step_counts.update(set(re.findall(r"\w+", steps)))
+
+    # Kata basa-basi (aduk, tambahkan, angkat, ...) = sering di langkah,
+    # jarang di judul/bahan, DAN jauh lebih sering di langkah daripada di
+    # judul/bahan. Syarat terakhir melindungi bahan seperti "cumi" yang
+    # memang sering disebut di langkah tapi juga nama bahan.
+    vocabulary = word_vectorizer.vocabulary_
+    rare_limit = 0.005 * len(docs)
+    filler_words = set()
+
+    for word, steps_n in step_counts.items():
+
+        if steps_n < 20:
+            continue
+
+        column = vocabulary.get(word)
+        title_n = doc_freq[column] if column is not None else 0
+
+        if title_n < rare_limit and steps_n > 5 * max(title_n, 1):
+            filler_words.add(word)
 
     # Pasangan kata di judul, dipakai untuk membaca singkatan
     pair_counts = Counter()
@@ -145,7 +179,7 @@ def load_index():
 
     return {
         "pairs": {pair: n for pair, n in pair_counts.items() if n >= 5},
-        "common_words": {w for w, n in step_counts.items() if n >= 20},
+        "filler_words": filler_words,
         "docs": docs,
         "titles": titles,
         # Kemiripan makna
@@ -161,8 +195,8 @@ def load_index():
 
 
 # ==========================================
-# 3. MEMAHAMI PERTANYAAN DENGAN QWEN
-#    Hasil Qwen hanya MEMBANTU pencarian,
+# 3. MEMAHAMI PERTANYAAN DENGAN LLM (GLM)
+#    Hasil LLM hanya MEMBANTU pencarian,
 #    tidak pernah membuang resep.
 # ==========================================
 
@@ -190,7 +224,13 @@ Pertanyaan: {question}
 """
 
     try:
-        data = json.loads(llm.invoke(prompt).content)
+        text = str(llm.invoke(prompt).content)
+
+        # Sebagian model menulis penalaran (<think>...</think>) atau teks lain
+        # di sekitar JSON. Buang penalarannya, lalu ambil objek JSON terakhir.
+        text = re.sub(r"<think>[\s\S]*?</think>", "", text)
+        matches = re.findall(r"\{[^{}]*\}", text)
+        data = json.loads(matches[-1])
 
         return {
             "intent": normalize_text(data.get("intent")),
@@ -270,17 +310,9 @@ def expand_abbreviations(text, index):
 
 
 def remove_filler(text, index):
-    """Buang kata yang umum di langkah tapi jarang di judul/bahan."""
+    """Buang kata basa-basi (sering di langkah, bukan nama/bahan masakan)."""
 
-    vocabulary = index["word_vectorizer"].vocabulary_
-    limit = 0.005 * len(index["docs"])
-
-    def is_filler(word):
-        column = vocabulary.get(word)
-        count = index["word_counts"][column] if column is not None else 0
-        return word in index["common_words"] and count < limit
-
-    kept = [w for w in text.split() if not is_filler(w)]
+    kept = [w for w in text.split() if w not in index["filler_words"]]
 
     return " ".join(kept) or text
 
@@ -314,7 +346,7 @@ def fix_typos(text, index):
     def fix(match):
         typed = match.group()
 
-        if len(typed) < 5 or typed in vocabulary or typed in index["common_words"]:
+        if len(typed) < 5 or typed in vocabulary or typed in index["filler_words"]:
             return typed
 
         candidates = [
@@ -340,7 +372,7 @@ def check_words(text, index, min_count=1):
 
     for word in re.findall(r"\w+", text):
 
-        if len(word) < 4 or word in index["common_words"]:
+        if len(word) < 4 or word in index["filler_words"]:
             continue
 
         if word not in vocabulary:
@@ -357,20 +389,20 @@ def check_words(text, index, min_count=1):
 
 def search_recipes(question, understanding=None, limit=3):
 
-    question = expand_abbreviations(normalize_text(question), load_index())
+    index = load_index()
+
+    question = expand_abbreviations(normalize_text(question), index)
 
     if understanding is None:
         understanding = understand_question(question)
 
-    index = load_index()
-
-    original = fix_typos(normalize_text(question), index)
+    original = fix_typos(question, index)
     cleaned = fix_typos(
         expand_abbreviations(understanding["query"], index), index
     )
 
-    # Kalau Qwen hanya membuang kata, pakai versi bersihnya saja.
-    # Kalau Qwen mengganti kata (misalnya menerjemahkan), pakai dua-duanya.
+    # Kalau LLM hanya membuang kata, pakai versi bersihnya saja.
+    # Kalau LLM mengganti kata (misalnya menerjemahkan), pakai dua-duanya.
     only_removed = bool(cleaned) and set(cleaned.split()) <= set(original.split())
 
     if only_removed:
@@ -391,7 +423,7 @@ def search_recipes(question, understanding=None, limit=3):
         print("Kata yang tidak ada di dataset:", missing)
         return []
 
-    # Kalau Qwen membuang nama yang dikenal dataset, tetap diwajibkan
+    # Kalau LLM membuang nama yang dikenal dataset, tetap diwajibkan
     if only_removed:
         _, required = check_words(original, index, min_count=3)
 
@@ -443,7 +475,7 @@ def ask_culinex(question):
 
     start = time.time()
     understanding = understand_question(question)
-    print("Hasil Qwen:", understanding)
+    print("Hasil LLM:", understanding)
 
     docs = search_recipes(question, understanding)
     print("Waktu proses:", round(time.time() - start, 2), "detik")
@@ -520,4 +552,4 @@ if __name__ == "__main__":
             break
 
         answer, docs, question_type = ask_culinex(question)
-        print(answer)
+        print(answer) 

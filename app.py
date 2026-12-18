@@ -1115,6 +1115,7 @@ elif page == "Recipes":
 
 
 
+
 # ==========================================
 # ABOUT
 # ==========================================
@@ -1174,8 +1175,10 @@ elif page == "About":
         <p><strong>Programming Language</strong><br>Python</p>
         <p><strong>Framework & Libraries</strong><br>
         LangChain · Streamlit · Hugging Face Sentence Transformers</p>
-        <p><strong>Language Model</strong><br>
-        Qwen 2.5 (1.5B) · Ollama</p>
+        <p><strong>Language Model (LLM)</strong><br>
+        GLM-4-7-Flash:Free (Kenari API)</p>
+        <p><strong>Embedding Model</strong><br>
+        paraphrase-multilingual-MiniLM-L12-v2</p>
         <p><strong>AI Architecture</strong><br>
         Retrieval-Augmented Generation (RAG)</p>
         <p><strong>Vector Database</strong><br>
@@ -1208,6 +1211,7 @@ elif page == "About":
         <p>• SVG</p>
     </div>
     """, unsafe_allow_html=True)
+
 
     # Footer
     st.markdown("""
