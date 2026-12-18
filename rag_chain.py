@@ -24,7 +24,7 @@ STRONG_SCORE = 0.55   # di atas ini pasti resep, walau LLM bilang di luar topik
 # Kata yang ada di lebih dari 20% resep dianggap terlalu umum untuk diwajibkan
 COMMON_WORD_RATIO = 0.20
 # Resep yang tidak memuat SEMUA kata yang dicari, skornya dikali angka ini
-PARTIAL_MATCH_FACTOR = 0.5
+PARTIAL_MATCH_FACTOR = 0.3
 
 
 # ==========================================
