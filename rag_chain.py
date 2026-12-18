@@ -21,6 +21,11 @@ load_dotenv()
 MIN_SCORE = 0.30      # di bawah ini dianggap tidak ketemu
 STRONG_SCORE = 0.55   # di atas ini pasti resep, walau LLM bilang di luar topik
 
+# Kata yang ada di lebih dari 20% resep dianggap terlalu umum untuk diwajibkan
+COMMON_WORD_RATIO = 0.20
+# Resep yang tidak memuat SEMUA kata yang dicari, skornya dikali angka ini
+PARTIAL_MATCH_FACTOR = 0.5
+
 
 # ==========================================
 # 1. MEMUAT MODEL
@@ -211,13 +216,16 @@ Jawab hanya JSON:
 Aturan:
 - intent: "recipe" jika tentang makanan atau masakan, selain itu "outside".
 - query: inti yang dicari (nama masakan, bahan, atau rasa) dalam bahasa Indonesia.
-- Buang kata basa-basi. Jangan menambahkan informasi sendiri.
+- Buang kata basa-basi (buatin, aku, dong, aja, resep, cara). Jangan menambahkan informasi sendiri.
+- JANGAN membuang nama bahan atau jenis makanan (ikan, ayam, udang, cumi, tahu, tempe, nasi, dst).
 - Panjangkan singkatan dan perbaiki salah ketik.
 
 Contoh:
 "buatin aku resep makanan kangkung" -> {{"intent": "recipe", "query": "kangkung"}}
 "resep toppoki" -> {{"intent": "recipe", "query": "toppoki"}}
 "mau masak chicken yang pedas dong" -> {{"intent": "recipe", "query": "ayam pedas"}}
+"ikan dabu dabu" -> {{"intent": "recipe", "query": "ikan dabu dabu"}}
+"cumi tepung" -> {{"intent": "recipe", "query": "cumi tepung"}}
 "siapa presiden indonesia" -> {{"intent": "outside", "query": ""}}
 
 Pertanyaan: {question}
@@ -387,6 +395,45 @@ def check_words(text, index, min_count=1):
     return missing, required
 
 
+def penalize_partial_matches(scores, original, index):
+    """
+    Kata dari pertanyaan ASLI (bukan hasil LLM) yang dikenal dataset
+    harus dimuat resep. Resep yang tidak memuat semuanya diturunkan
+    skornya, jadi "ikan dabu dabu" tidak menampilkan resep udang di atas
+    resep ikan, dan "nasi goreng seafood" tidak menampilkan sapo tahu.
+
+    Kata yang terlalu umum (ada di > COMMON_WORD_RATIO resep) dilewati.
+    """
+
+    vocabulary = index["word_vectorizer"].vocabulary_
+    total = len(index["docs"])
+
+    must_words = []
+
+    for word in dict.fromkeys(re.findall(r"\w+", original)):
+
+        if len(word) < 3 or word not in vocabulary:
+            continue
+
+        if word in index["filler_words"]:
+            continue
+
+        if index["word_counts"][vocabulary[word]] >= COMMON_WORD_RATIO * total:
+            continue
+
+        must_words.append(word)
+
+    if not must_words:
+        return scores
+
+    has_all = np.logical_and.reduce([
+        index["full_words"][:, vocabulary[word]].toarray().ravel() > 0
+        for word in must_words
+    ])
+
+    return np.where(has_all, scores, scores * PARTIAL_MATCH_FACTOR)
+
+
 def search_recipes(question, understanding=None, limit=3):
 
     index = load_index()
@@ -433,6 +480,9 @@ def search_recipes(question, understanding=None, limit=3):
     for has_word in required:
         scores = np.where(has_word, np.maximum(scores, MIN_SCORE), 0)
 
+    # Resep yang tidak memuat semua kata pertanyaan asli diturunkan
+    scores = penalize_partial_matches(scores, original, index)
+
     results, seen_titles = [], set()
 
     for i in np.argsort(scores)[::-1]:
@@ -451,7 +501,8 @@ def search_recipes(question, understanding=None, limit=3):
             metadata={
                 **doc.metadata,
                 "score": round(float(scores[i]), 3),
-                "searched_for": cleaned or original
+                # Tampilkan pertanyaan asli, bukan hasil potongan LLM
+                "searched_for": original or cleaned
             }
         ))
 
