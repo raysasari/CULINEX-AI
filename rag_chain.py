@@ -26,6 +26,17 @@ STRONG_SCORE = 0.55   # di atas ini pasti resep, walau LLM bilang di luar topik
 # set ke 1.1 untuk mematikan jalur ini.
 SEMANTIC_TITLE = 0.85
 
+# Kata permintaan: bukan bagian nama masakan. Dibuang di kode (tidak hanya
+# oleh LLM) supaya tidak dianggap wajib ada di judul. Tambah sesuai kebutuhan.
+REQUEST_WORDS = {
+    "resep", "resepnya", "cara", "caranya", "membuat", "buat", "buatkan",
+    "buatin", "bikin", "bikinin", "bikinkan", "makanan", "masakan", "olahan",
+    "aku", "saya", "dong", "deh", "sih", "nih", "ya", "kak", "tolong",
+    "minta", "mau", "ingin", "pengen", "carikan", "cari", "bantu",
+    "tampilkan", "tunjukkan", "kasih", "gimana", "bagaimana",
+    "yang", "dengan", "untuk", "apa"
+}
+
 
 # ==========================================
 # 1. MEMUAT MODEL
@@ -96,8 +107,7 @@ def embed_with_cache(texts, name):
 
 # ==========================================
 # 2. MEMBUAT INDEKS PENCARIAN (sekali saja)
-#    Semua "kosakata" diambil dari dataset,
-#    tidak ada daftar kata yang ditulis manual.
+#    Semua "kosakata" diambil dari dataset.
 # ==========================================
 
 @st.cache_resource(show_spinner="Menyiapkan indeks resep...")
@@ -217,9 +227,8 @@ def load_index():
 
 # ==========================================
 # 3. MEMAHAMI PERTANYAAN DENGAN LLM (GLM)
-#    GLM yang mengubah kalimat apa pun menjadi
-#    kata kunci. Kode tidak menambahkan kata
-#    dari kalimat asli ke syarat pencarian.
+#    Hasil LLM hanya MEMBANTU pencarian,
+#    tidak pernah membuang resep.
 # ==========================================
 
 # Hanya hasil yang berhasil disimpan, supaya kegagalan sementara
@@ -233,38 +242,30 @@ def understand_question(question):
         return _understanding_cache[question]
 
     prompt = f"""
-Kamu membantu pencarian resep masakan Indonesia. Pengguna bisa mengetik
-dengan kalimat apa saja: santai, panjang, singkatan, atau salah ketik.
+Kamu membantu pencarian resep masakan Indonesia.
 
 Jawab hanya JSON:
-{{"intent": "recipe", "mode": "specific", "query": ""}}
+{{"intent": "recipe", "query": ""}}
 
 Aturan:
 - intent: "recipe" jika tentang makanan atau masakan, selain itu "outside".
-- mode: "specific" jika pengguna menyebut nama masakan tertentu
-  (cumi goreng tepung, nasi goreng seafood, ayam bakar kecap).
-  "general" jika pengguna meminta ide/rekomendasi atau hanya menyebut
-  satu bahan/jenis makanan (ikan, ayam, olahan cumi).
-- query (specific): nama masakan lengkap. JANGAN buang kata yang menentukan
-  jenis masakan: goreng, bakar, kuah, tepung, crispy, seafood, saus, pedas.
-  Urutan kata jangan diubah.
-- query (general): hanya nama bahan atau jenis masakan utamanya (1-2 kata).
-  Buang semua kata sifat, keterangan, dan basa-basi.
-- query hanya berisi nama masakan, bahan, atau rasa. Semua kata lain dibuang.
+- query: nama masakan, bahan, atau rasa dalam bahasa Indonesia.
+- JANGAN buang kata yang menentukan jenis masakan: goreng, bakar, kuah, tepung,
+  crispy, seafood, saus, pedas, dan sejenisnya. Urutan kata jangan diubah.
+- Buang HANYA kata permintaan: resep, cara, bikin, buatin, aku, dong, olahan,
+  masakan, makanan.
 - Jangan menambahkan informasi sendiri.
 - Panjangkan singkatan dan perbaiki salah ketik.
 
 Contoh:
-"buatin aku resep makanan kangkung" -> {{"intent": "recipe", "mode": "general", "query": "kangkung"}}
-"cumi goreng tepung" -> {{"intent": "recipe", "mode": "specific", "query": "cumi goreng tepung"}}
-"olahan cumi" -> {{"intent": "recipe", "mode": "general", "query": "cumi"}}
-"resep ayam bakar kecap dong" -> {{"intent": "recipe", "mode": "specific", "query": "ayam bakar kecap"}}
-"nasi goreng seafood" -> {{"intent": "recipe", "mode": "specific", "query": "nasi goreng seafood"}}
-"aku ada bahan ikan enaknya buat apa" -> {{"intent": "recipe", "mode": "general", "query": "ikan"}}
-"ide masakan ayam khas indonesia" -> {{"intent": "recipe", "mode": "general", "query": "ayam"}}
-"resep toppoki" -> {{"intent": "recipe", "mode": "specific", "query": "toppoki"}}
-"mau masak chicken yang pedas dong" -> {{"intent": "recipe", "mode": "specific", "query": "ayam pedas"}}
-"siapa presiden indonesia" -> {{"intent": "outside", "mode": "specific", "query": ""}}
+"buatin aku resep makanan kangkung" -> {{"intent": "recipe", "query": "kangkung"}}
+"cumi goreng tepung" -> {{"intent": "recipe", "query": "cumi goreng tepung"}}
+"olahan cumi" -> {{"intent": "recipe", "query": "cumi"}}
+"resep ayam bakar kecap dong" -> {{"intent": "recipe", "query": "ayam bakar kecap"}}
+"nasi goreng seafood" -> {{"intent": "recipe", "query": "nasi goreng seafood"}}
+"resep toppoki" -> {{"intent": "recipe", "query": "toppoki"}}
+"mau masak chicken yang pedas dong" -> {{"intent": "recipe", "query": "ayam pedas"}}
+"siapa presiden indonesia" -> {{"intent": "outside", "query": ""}}
 
 Pertanyaan: {question}
 """
@@ -278,11 +279,8 @@ Pertanyaan: {question}
         matches = re.findall(r"\{[^{}]*\}", text)
         data = json.loads(matches[-1])
 
-        mode = normalize_text(data.get("mode"))
-
         result = {
             "intent": normalize_text(data.get("intent")),
-            "mode": "general" if mode == "general" else "specific",
             "query": normalize_text(data.get("query"))
         }
 
@@ -294,8 +292,8 @@ Pertanyaan: {question}
         return result
 
     except Exception as e:
-        print("Error pemahaman pertanyaan (GLM gagal, pakai kalimat asli):", e)
-        return {"intent": "recipe", "mode": "specific", "query": ""}
+        print("Error pemahaman pertanyaan:", e)
+        return {"intent": "recipe", "query": ""}
 
 
 # ==========================================
@@ -359,6 +357,12 @@ def remove_filler(text, index):
     kept = [w for w in text.split() if w not in index["filler_words"]]
 
     return " ".join(kept) or text
+
+
+def strip_request_words(text):
+    """Buang kata permintaan (resep, buatin, dong, ...)."""
+
+    return " ".join(w for w in text.split() if w not in REQUEST_WORDS)
 
 
 def is_small_typo(typed, word):
@@ -457,21 +461,6 @@ def ingredient_mask(word, index):
     return index["full_words"][:, column].toarray().ravel() > 0
 
 
-def keep_title_words(text, index):
-    """
-    Untuk kalimat asli (kalau GLM gagal): simpan hanya kata yang ada di judul
-    resep mana pun. Kata percakapan (aku, ada, buat, apa, ...) hilang sendiri
-    karena memang tidak dipakai di judul. Ditentukan dari dataset.
-    """
-
-    kept = [
-        w for w in text.split()
-        if len(w) >= 3 and title_mask(w, index).any()
-    ]
-
-    return " ".join(kept)
-
-
 def rarest_term(terms, index):
     """Kata paling jarang di dataset = biasanya bahan/masakan utamanya."""
 
@@ -534,14 +523,6 @@ def find_recipes(text, index, limit):
 
     for word in ingredient_terms:
         strict &= ingredient_mask(word, index)
-
-    # Diagnosis: berapa judul yang memuat tiap kata, dan berapa yang cocok semua
-    print(
-        "  Judul per kata:",
-        {w: int(title_mask(w, index).sum()) for w in title_terms},
-        "| kata hanya di bahan:", ingredient_terms,
-        "| cocok semua:", int(strict.sum())
-    )
 
     scores, title_meaning = score_recipes(text, index)
 
@@ -630,34 +611,6 @@ def find_recipes(text, index, limit):
     return results
 
 
-def relax_general(text, index, limit):
-    """
-    Hanya untuk pertanyaan umum (minta ide) yang katanya terlalu banyak.
-    Kata yang paling jarang di judul dibuang satu per satu (biasanya kata
-    keterangan seperti "khas"), kata yang paling sering di judul (bahan
-    utamanya: ayam, ikan, ...) dipertahankan paling akhir.
-    """
-
-    words = [
-        w for w in dict.fromkeys(re.findall(r"\w+", text))
-        if len(w) >= 3 and w not in index["filler_words"]
-        and title_mask(w, index).any()
-    ]
-
-    words.sort(key=lambda w: title_mask(w, index).sum())
-
-    while len(words) > 1:
-        words = words[1:]
-        attempt = " ".join(words)
-        print("  Dilonggarkan menjadi:", attempt)
-        results = find_recipes(attempt, index, limit)
-
-        if results:
-            return results
-
-    return []
-
-
 def suggest_similar(text, index, limit=3):
     """
     Saran judul yang hampir cocok: memuat bahan utamanya dan kurang satu kata.
@@ -716,51 +669,33 @@ def search_recipes(question, understanding=None, limit=3):
     if understanding is None:
         understanding = understand_question(question)
 
-    mode = understanding.get("mode", "specific")
-
-    # Kata kunci dari GLM = sumber utama.
+    original = strip_request_words(
+        remove_filler(fix_typos(question, index), index)
+    )
     cleaned = fix_typos(
         expand_abbreviations(understanding["query"], index), index
     )
-    cleaned = remove_filler(cleaned, index) if cleaned else ""
+    cleaned = strip_request_words(
+        remove_filler(cleaned, index) if cleaned else ""
+    )
 
-    if cleaned:
-        # Kata yang tidak ada di dataset (setelah GLM membersihkan) = resep
-        # memang tidak ada, mis. nama masakan yang tidak ada di database.
-        missing, _ = check_words(cleaned, index)
+    if not (cleaned or original):
+        return []
 
-        if missing:
-            print("Kata yang tidak ada di dataset:", missing)
-            return []
+    # Kata panjang yang tidak ada di dataset = resep tidak mungkin ada
+    missing, _ = check_words(cleaned or original, index)
 
-        attempts = [cleaned]
+    if missing:
+        print("Kata yang tidak ada di dataset:", missing)
+        return []
 
-    else:
-        # GLM gagal / tidak memberi kata kunci: pakai kalimat asli, tapi hanya
-        # kata yang dikenal judul resep. Kata asing tidak memblokir pencarian.
-        fallback = keep_title_words(
-            remove_filler(fix_typos(question, index), index), index
-        )
-
-        if not fallback:
-            return []
-
-        attempts = [fallback]
-
-    for text in attempts:
-        print("Mencari dengan kata:", text, "| mode:", mode)
+    # Pakai hasil LLM dulu; kalau kosong, coba kalimat asli pengguna
+    for text in dict.fromkeys(t for t in (cleaned, original) if t):
+        print("Mencari dengan kata:", text)
         results = find_recipes(text, index, limit)
 
         if results:
             return results
-
-        # Pertanyaan umum yang katanya terlalu banyak: longgarkan bertahap.
-        # Pertanyaan spesifik tidak pernah dilonggarkan.
-        if mode == "general" and len(text.split()) >= 2:
-            results = relax_general(text, index, limit)
-
-            if results:
-                return results
 
     return []
 
@@ -807,15 +742,11 @@ def ask_culinex(question):
     if not docs:
         index = load_index()
 
-        query_text = understanding["query"] or question
+        query_text = (
+            strip_request_words(understanding["query"] or question) or question
+        )
         fixed = fix_typos(query_text, index)
-
-        # Kata asing hanya dilaporkan kalau GLM memberi kata kunci.
-        # Dari kalimat asli, kata percakapan memang tidak ada di dataset.
-        missing = []
-
-        if understanding["query"]:
-            missing, _ = check_words(fixed, index)
+        missing, _ = check_words(fixed, index)
 
         if missing:
             answer = (
@@ -829,7 +760,9 @@ def ask_culinex(question):
             "Coba gunakan nama masakan atau bahan yang berbeda."
         )
 
-        suggestions = suggest_similar(remove_filler(fixed, index), index)
+        suggestions = suggest_similar(
+            strip_request_words(remove_filler(fixed, index)), index
+        )
 
         if suggestions:
             answer += (
@@ -880,4 +813,4 @@ if __name__ == "__main__":
             break
 
         answer, docs, question_type = ask_culinex(question)
-        print(answer) 
+        print(answer)  
